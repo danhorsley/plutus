@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import pygame
+import pygame.freetype
 
 from plutus.sim import (
     PHASE_LABELS,
@@ -72,6 +73,31 @@ HISTORY_WINDOW  = 500
 
 SPEEDS = [1, 2, 5, 10]
 DEFAULT_SPEED_IDX = 2    # 5 tps — comfortable for reading the tape
+
+
+class _FTFont:
+    """Thin wrapper around ``pygame.freetype.Font`` that mirrors the two
+    ``pygame.font.Font`` methods the renderer actually uses (``render``
+    and ``size``). FreeType's hinted, anti-aliased output produces
+    consistent glyph heights at small sizes in both native and browser
+    builds — the legacy bitmap path (`pygame.font`) had jagged digits."""
+
+    def __init__(self, size: int, bold: bool = False):
+        f = pygame.freetype.Font(None, size)
+        f.antialiased = True
+        f.strong = bold                     # synthetic bold
+        # Pad origin so render() output doesn't clip the top of tall glyphs.
+        f.pad = True
+        self._f = f
+
+    def render(self, text: str, antialias: bool = True,
+               color: Tuple[int, int, int] = (255, 255, 255)) -> pygame.Surface:
+        surf, _rect = self._f.render(text, fgcolor=color)
+        return surf
+
+    def size(self, text: str) -> Tuple[int, int]:
+        rect = self._f.get_rect(text)
+        return (rect.width, rect.height)
 
 
 @dataclass
@@ -124,9 +150,14 @@ class App:
         self.screen = pygame.display.set_mode((WIN_W, WIN_H))
         self.clock = pygame.time.Clock()
 
-        self.font       = pygame.font.SysFont("menlo,consolas,monospace", 13)
-        self.font_big   = pygame.font.SysFont("menlo,consolas,monospace", 18, bold=True)
-        self.font_tiny  = pygame.font.SysFont("menlo,consolas,monospace", 10)
+        # Text rendering uses pygame.freetype (LCD-subpixel, hinted) rather
+        # than pygame.font. The legacy bitmap path renders inconsistent
+        # glyph heights at small sizes — especially visible in the browser
+        # where digit strings like dates looked jagged.
+        pygame.freetype.init()
+        self.font       = _FTFont(16)
+        self.font_big   = _FTFont(21, bold=True)
+        self.font_tiny  = _FTFont(13)
 
         self._config = config
         self._roster_name = roster_name
@@ -267,10 +298,13 @@ class App:
         if key == pygame.K_SPACE:
             self.paused = not self.paused
             return
-        elif key == pygame.K_LEFT:
+        elif key == pygame.K_s or key == pygame.K_LEFT:
+            # "S" for slower. Arrows kept as a legacy binding for native
+            # users, but browsers often claim arrow keys for page scroll
+            # so S / F are the canonical bindings now.
             self.speed_idx = max(0, self.speed_idx - 1)
             return
-        elif key == pygame.K_RIGHT:
+        elif key == pygame.K_f or key == pygame.K_RIGHT:
             self.speed_idx = min(len(SPEEDS) - 1, self.speed_idx + 1)
             return
         elif key == pygame.K_r:
@@ -627,7 +661,7 @@ class App:
 
         label = self.font.render("NEWS", True, COL_TEXT_DIM)
         self.screen.blit(label, (rect.x + 8, rect.y + rect.h // 2 - 8))
-        hint = self.font_tiny.render("\u25b8 click for history",
+        hint = self.font_tiny.render("> click for history",
                                       True, COL_TEXT_DIM)
         self.screen.blit(hint,
                          (rect.x + rect.w - hint.get_width() - 8,
@@ -662,6 +696,11 @@ class App:
         x = rect.x + 58
         y = rect.y + 4
         h = rect.h - 8
+        # Reserve space on the far right for the "click for history" hint
+        # plus a potential "+N more" marker. Pills that would overflow this
+        # limit are dropped from the visible set BEFORE rendering (previous
+        # logic painted them first, which caused clipping and overlap).
+        right_limit = rect.x + rect.w - 140
         for idx, (kind, item) in enumerate(ticker_items):
             if kind == "event":
                 ev = item
@@ -676,13 +715,16 @@ class App:
             elif kind == "rumour":
                 r = item
                 col = COL_RUMOUR
-                label_text = f"~ {r.event_display}"
-                if r.affected and len(r.affected) <= 3:
-                    label_text += f" ({','.join(r.affected)})"
-                # Convert fires_in from ticks (phases) to calendar days.
                 lo_d = max(1, r.fires_in_min // TICKS_PER_DAY)
                 hi_d = max(lo_d, r.fires_in_max // TICKS_PER_DAY)
-                sub_text = f"[{r.source}] in {lo_d}-{hi_d}d"
+                # All info inline — source, event, commodities, timing —
+                # so nothing lands on a sub-line that would collide with
+                # the main label inside a 20px pill.
+                label_text = f"~ [{r.source}] {r.event_display}"
+                if r.affected and len(r.affected) <= 3:
+                    label_text += f" ({','.join(r.affected)})"
+                label_text += f"  in {lo_d}-{hi_d}d"
+                sub_text = ""
             else:                                       # quip
                 q = item
                 col = q.color
@@ -693,20 +735,26 @@ class App:
                 # overlays the main label at this pill height.
                 sub_text = ""
 
-            pygame.draw.rect(self.screen, _shade(col, 0.35), (x, y, 1, h))
             lab = self.font.render(label_text, True, col)
-            self.screen.blit(lab, (x + 6, y + 2))
             sub = self.font_tiny.render(sub_text, True, COL_TEXT_DIM)
-            self.screen.blit(sub, (x + 6, y + h - 12))
             advance = max(lab.get_width(), sub.get_width()) + 26
-            x += advance
-            if x > rect.x + rect.w - 90:
-                extra = len(ticker_items) - idx - 1
+
+            # Skip this pill AND stop rendering further ones if it would
+            # overrun the reserved right-edge space. Show "+N more" in the
+            # gap instead.
+            if x + advance > right_limit:
+                extra = len(ticker_items) - idx
                 if extra > 0:
                     more = self.font_tiny.render(f"+{extra} more",
                                                   True, COL_TEXT_DIM)
                     self.screen.blit(more, (x, y + h // 2 - 5))
                 break
+
+            # Paint the pill.
+            pygame.draw.rect(self.screen, _shade(col, 0.35), (x, y, 1, h))
+            self.screen.blit(lab, (x + 6, y + 2))
+            self.screen.blit(sub, (x + 6, y + h - 12))
+            x += advance
 
     def _panel(self, rect: pygame.Rect, title: str) -> pygame.Rect:
         pygame.draw.rect(self.screen, COL_PANEL, rect, border_radius=4)
@@ -1561,7 +1609,7 @@ class App:
         x += pill_w + 8
 
         # Lot size: [−] [N] [+]
-        self._draw_button(pygame.Rect(x, y, 22, btn_h), "−", COL_TEXT,
+        self._draw_button(pygame.Rect(x, y, 22, btn_h), "-", COL_TEXT,
                           COL_PANEL_EDGE, action=("lot_delta", -1))
         x += 22
         size_rect = pygame.Rect(x, y, 48, btn_h)
@@ -1606,8 +1654,8 @@ class App:
         # (≈ what you'll pay/receive, not a hard limit). In LMT, exact price.
         col_sell = (180, 70, 80)
         col_buy  = (80, 160, 100)
-        sell_label = f"SELL \u2248{sell_px:.0f}" if self._market_mode else f"SELL @ {sell_px:.1f}"
-        buy_label  = f"BUY \u2248{buy_px:.0f}"  if self._market_mode else f"BUY @ {buy_px:.1f}"
+        sell_label = f"SELL ~{sell_px:.0f}" if self._market_mode else f"SELL @ {sell_px:.1f}"
+        buy_label  = f"BUY ~{buy_px:.0f}"  if self._market_mode else f"BUY @ {buy_px:.1f}"
         self._draw_button(pygame.Rect(x, y, 110, btn_h),
                           sell_label, (255, 240, 230), col_sell,
                           action=("sell", None))
@@ -1626,7 +1674,7 @@ class App:
                           cancel_col, cancel_bg, font=self.font_tiny,
                           action=("cancel", None))
         x += 72 + 6
-        self._draw_button(pygame.Rect(x, y, 62, btn_h), "STEP ▸",
+        self._draw_button(pygame.Rect(x, y, 62, btn_h), "STEP >",
                           COL_TEXT, _shade(COL_FUND, 0.65),
                           font=self.font_tiny, action=("step", None))
         x += 62 + 12
@@ -1801,7 +1849,7 @@ class App:
         hints = [
             "SPACE  pause",
             "N  step 1 tick",
-            "\u2190 / \u2192  speed",
+            "S / F  slower / faster",
             "R  reset    Q  quit",
         ]
         total_rows = len(legend) + len(hints) + 1     # +1 for "legend" header

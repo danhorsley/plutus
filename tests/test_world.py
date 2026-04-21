@@ -1138,6 +1138,47 @@ def test_player_can_short_once_tier_1_unlocked():
     assert ok
 
 
+def test_short_records_entry_price_as_cost_basis():
+    """Opening a short records the fill price as the cost basis, so the
+    UI can show the entry price and compute return %."""
+    w = World(_one_market_config(seed=0, enable_shorting=True))
+    p = w.create_player(25_000.0)
+    w.player_ledger.current_equity = 25_000.0
+    w._check_tier_unlocks()
+    assert w.tier_grants("short")
+    # Aggressive sell at price 0.01 — guaranteed fill from consumer bids.
+    ok, _ = w.queue_player_order("ask", "cotton", 3, 0.01)
+    assert ok
+    w.step()
+    assert p.inv("cotton") < 0
+    # Cost basis for the newly-opened short must exist and equal the
+    # clearing price (the fill price).
+    assert "cotton" in w.player_ledger.cost_basis
+    assert w.player_ledger.cost_basis["cotton"] > 0
+
+
+def test_short_then_cover_realizes_pnl():
+    w = World(_one_market_config(seed=0, enable_shorting=True))
+    p = w.create_player(25_000.0)
+    w.player_ledger.current_equity = 25_000.0
+    w._check_tier_unlocks()
+    # Open short.
+    w.queue_player_order("ask", "cotton", 5, 0.01)
+    w.step()
+    short_qty = -p.inv("cotton")
+    assert short_qty > 0
+    short_avg = w.player_ledger.cost_basis["cotton"]
+    realised_before = w.player_ledger.realized_pnl
+    # Cover fully (market buy).
+    w.queue_player_order("bid", "cotton", short_qty, 10_000.0)
+    w.step()
+    assert p.inv("cotton") == 0
+    # Cost basis gone on fully-closed position.
+    assert "cotton" not in w.player_ledger.cost_basis
+    # Some realized P&L recorded (sign depends on price move since short).
+    assert w.player_ledger.realized_pnl != realised_before
+
+
 def test_tier_crossing_queues_unlock():
     w = World(SimConfig(seed=0))
     w.create_player(5_000.0)
@@ -1212,6 +1253,8 @@ if __name__ == "__main__":
         test_tier_lookup_by_equity,
         test_player_cannot_short_before_tier_1,
         test_player_can_short_once_tier_1_unlocked,
+        test_short_records_entry_price_as_cost_basis,
+        test_short_then_cover_realizes_pnl,
         test_tier_crossing_queues_unlock,
         test_create_player_has_zero_inventory_everywhere,
         test_player_skipped_in_ai_decisions,

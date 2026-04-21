@@ -45,8 +45,11 @@ IS_BROWSER = sys.platform in ("emscripten", "wasi")
 
 
 def _browser_config():
-    cfg = SimConfig(seed=12, traders=list(BUBBLE_TRADERS))
-    return cfg, "bubble", False, 10000.0
+    # Browser visitors land directly in player mode with the classic roster
+    # — more stable than bubble for first-time players to orient themselves
+    # and experience the welcome / tier unlock flow as intended.
+    cfg = SimConfig(seed=12, traders=list(CLASSIC_TRADERS))
+    return cfg, "classic", True, 10000.0
 
 
 def _native_config():

@@ -588,26 +588,63 @@ class World:
     def _record_player_trade(self, commodity: str, delta: int, price: float,
                               inv_before: int) -> None:
         """Update the player's cost-basis and realised P&L after a fill.
-        `delta` is the signed inventory change (positive = bought, negative =
-        sold). V1 is long-only so we only handle inv_before >= 0 paths."""
+        Handles long and short positions symmetrically — cost_basis[commodity]
+        always holds the weighted-average entry price of the current
+        position (long or short), and realized_pnl accrues on any closing
+        volume. `delta` is signed: +N bought, -N sold."""
         ledger = self.player_ledger
         if ledger is None:
             return
-        if delta > 0:
-            # Buy — extending or opening a long.
-            old_total = ledger.cost_basis.get(commodity, 0.0) * max(0, inv_before)
-            new_qty = max(0, inv_before) + delta
-            new_avg = (old_total + price * delta) / new_qty
-            ledger.cost_basis[commodity] = new_avg
+        inv_after = inv_before + delta
+
+        # 1) Buying while long (or flat) — extend/open a long at price.
+        if delta > 0 and inv_before >= 0:
+            old_total = ledger.cost_basis.get(commodity, 0.0) * inv_before
+            ledger.cost_basis[commodity] = (
+                (old_total + price * delta) / inv_after
+            )
             side = "buy"
-        else:
-            # Sell — closing long.
+
+        # 2) Selling while short (or flat) — extend/open a short at price.
+        elif delta < 0 and inv_before <= 0:
+            short_before = -inv_before               # qty already short
+            short_added = -delta
+            new_short = short_before + short_added
+            old_avg = ledger.cost_basis.get(commodity, 0.0)
+            ledger.cost_basis[commodity] = (
+                (old_avg * short_before + price * short_added) / new_short
+            )
+            side = "sell"
+
+        # 3) Selling into a long — realize PnL; possibly flip to short.
+        elif delta < 0 and inv_before > 0:
             sold = -delta
-            old_avg = ledger.cost_basis.get(commodity, price)
-            ledger.realized_pnl += (price - old_avg) * sold
-            if inv_before + delta <= 0:
+            long_avg = ledger.cost_basis.get(commodity, price)
+            closed = min(sold, inv_before)
+            ledger.realized_pnl += (price - long_avg) * closed
+            extra_short = sold - closed
+            if extra_short > 0:
+                # Position flipped long → short; new basis = fill price.
+                ledger.cost_basis[commodity] = price
+            elif inv_after == 0:
                 ledger.cost_basis.pop(commodity, None)
             side = "sell"
+
+        # 4) Buying to cover a short — realize PnL; possibly flip to long.
+        else:   # delta > 0 and inv_before < 0
+            bought = delta
+            short_avg = ledger.cost_basis.get(commodity, price)
+            short_before = -inv_before
+            closed = min(bought, short_before)
+            ledger.realized_pnl += (short_avg - price) * closed
+            extra_long = bought - closed
+            if extra_long > 0:
+                # Position flipped short → long; new basis = fill price.
+                ledger.cost_basis[commodity] = price
+            elif inv_after == 0:
+                ledger.cost_basis.pop(commodity, None)
+            side = "buy"
+
         ledger.trade_log.append(FillRecord(
             tick=self.tick, commodity=commodity,
             side=side, qty=abs(delta), price=price,
